@@ -285,6 +285,15 @@ def main() -> int:
         print(f"  {name + '.js':<18} {n:>4} 条  {size/1024/1024:5.2f}MB")
     print(f"  index.js           {len(idx_text)/1024:5.1f}KB")
     print(f"合计 {total/1024/1024:.1f}MB（base64 后）")
+
+    # 分块变了，素材清单必须跟着变，否则客户端算不出「哪几块要更新」，
+    # 会一直以为本地是最新的。放在这里自动跑，避免漏一步。
+    try:
+        import subprocess
+        here = Path(__file__).resolve().parent
+        subprocess.run([sys.executable, str(here / "build_pack_manifest.py")], check=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"  ! 生成 pack/manifest.json 失败：{exc}（手动跑 tools/build_pack_manifest.py）")
     return 0
 
 

@@ -363,9 +363,10 @@
   </div>
 </div>
 
-<!-- 语音分块版本号：改过任何 voice/chunks/*.js 的内容后，必须把下面 3 处 REV 一起递增
-     （内联常量、index.js 的 ?v=、sw.js SHELL 里的 core.js ?v=）。
-     否则 SW / 浏览器 HTTP 缓存会继续返回旧分块，读条显示「已就绪」但孩子听不到声音。 -->
+<!-- 语音分块版本号已废弃（保留常量只为兼容旧缓存的调试脚本）：现在每一块的版本身份
+     写在 pack/manifest.json 的 hash 里，由素材包预装器逐块比对，改一块只重下那一块。
+     部署流程：改完语音 → split_voice.py → build_pack_manifest.py → 推 pack/ 与 voice/。
+     index.js 自身仍带 ?v=（它 40KB，属于外壳，随 SW 版本一起换）。 -->
 <script>window.VOICE_CHUNK_REV = '20261114b';</script>
 <script src="voice/chunks/index.js?v=20261114b"></script>
 <script src="assets.js"></script>
@@ -400,11 +401,109 @@
   var voiceChunkState = {};    // name -> 'loading' | 'done' | 'failed'
   var voiceChunkWaiters = {};  // name -> [callback(ok)]
 
-  /* 分块 URL 统一带版本号：内容一变，URL 就变，任何历史缓存都不会命中。
+  /* 分块 URL 不再带 ?v= 版本号。
+     原因：全站预装（见下面的素材包）需要「按块增量更新」——同一块内容没变就不重下。
+     若沿用全局单值 VOICE_CHUNK_REV，改任意一块都会让 56 个 URL 全变，45MB 全部重下。
+     现在版本判定交给 pack/manifest.json 的逐块 hash，URL 恒定，缓存键稳定；
+     内容变了由素材包主动失效那一条缓存（见 assetPack.sync）。
      整包离线下载、读条预取、say() 兜底补加载走的都是这里，必须保持同一套 URL。 */
   function voiceChunkUrl(name) {
-    var rev = window.VOICE_CHUNK_REV;
-    return 'voice/chunks/' + name + '.js' + (rev ? '?v=' + rev : '');
+    return 'voice/chunks/' + name + '.js';
+  }
+
+  /* ---------------- 素材下载通道 ----------------
+     旧实现用 <script src> 直接加载：浏览器只给一次机会，断了就是断了——
+     PAD 上一块 2MB 的语音重试三次仍失败，整关就没有声音，正是「素材下不下来」的来源。
+     这里换成 fetch：可控超时、可重试、可换线路、可拿到字节数做真实进度，
+     下完落进 Cache Storage，再用 blob 脚本执行——一次网络请求同时完成「缓存 + 运行」。 */
+  var PACK_ALT_BASES = [
+    '',                                                                   // 主源：本站（GitHub Pages）
+    'https://raw.githubusercontent.com/lipinglabs/lilearn-english/main/',   // 备源 1
+    'https://gcore.jsdelivr.net/gh/lipinglabs/lilearn-english@main/'        // 备源 2（CDN）
+  ];
+  var packBaseIdx = 0;          // 主源能通就一直用主源，连续失败才换
+
+  function packAbsUrl(path, baseIdx) {
+    var base = PACK_ALT_BASES[baseIdx == null ? packBaseIdx : baseIdx] || '';
+    return base ? (base + String(path).replace(/^\.?\//, '')) : path;
+  }
+
+  function fetchWithTimeout(url, ms) {
+    if (!window.fetch) return Promise.resolve(null);
+    var ctl = window.AbortController ? new AbortController() : null;
+    var timer = setTimeout(function () {
+      if (ctl) { try { ctl.abort(); } catch (e) { /* 已结束 */ } }
+    }, ms);
+    var init = { cache: 'no-store' };
+    if (ctl) init.signal = ctl.signal;
+    return fetch(url, init).then(function (r) {
+      clearTimeout(timer);
+      return (r && r.ok) ? r : null;
+    }, function () {
+      clearTimeout(timer);
+      return null;
+    });
+  }
+
+  /**
+   * 取一个素材文件，带超时 / 退避重试 / 备用线路。
+   * 返回 Promise<Response|null>，调用方自己决定怎么用（读文本或落盘）。
+   * 失败重试的节奏：0 → 0.5s → 1.2s → 2.6s，后两次换线路。
+   */
+  function packFetch(path, opt) {
+    opt = opt || {};
+    var tries = opt.tries || 4;
+    var timeout = opt.timeout || 22000;
+    var i = 0;
+    function next() {
+      if (i >= tries) return Promise.resolve(null);
+      var k = i++;
+      var wait = k === 0 ? 0 : (k === 1 ? 500 : (k === 2 ? 1200 : 2600));
+      /* 前两次走当前线路（多为瞬断，同线路重试最快恢复），之后逐级切备用 */
+      var idx = k <= 1 ? packBaseIdx : Math.min(k - 1, PACK_ALT_BASES.length - 1);
+      return new Promise(function (r) { setTimeout(r, wait); })
+        .then(function () { return fetchWithTimeout(packAbsUrl(path, idx), timeout); })
+        .then(function (r) {
+          if (r) { if (idx === 0) packBaseIdx = 0; return r; }
+          if (idx === 0 && k >= 1) packBaseIdx = 1;
+          return next();
+        });
+    }
+    return next();
+  }
+
+  /** 把脚本文本执行掉。走 blob 而不是 eval，省掉 CSP 与调试定位的麻烦 */
+  function execChunkScript(code, label, done) {
+    var url = '';
+    try {
+      var blob = new Blob([code + '\n//# sourceURL=' + label + '.js'], { type: 'text/javascript' });
+      url = URL.createObjectURL(blob);
+    } catch (e) { done(false); return; }
+    var s = document.createElement('script');
+    var settled = false;
+    function fin(ok) {
+      if (settled) return;
+      settled = true;
+      setTimeout(function () {
+        try { URL.revokeObjectURL(url); } catch (e) { /* 已回收 */ }
+        if (s.parentNode) s.parentNode.removeChild(s);
+      }, 1200);
+      done(ok);
+    }
+    s.src = url;
+    s.async = true;
+    s.onload = function () { fin(true); };
+    s.onerror = function () { fin(false); };
+    document.head.appendChild(s);
+  }
+
+  var VOICE_CACHE = 'lilearn-voice-pack';
+
+  function voiceCached(name) {
+    if (!window.caches) return Promise.resolve(null);
+    return caches.open(VOICE_CACHE).then(function (c) {
+      return c.match(voiceChunkUrl(name));
+    }).catch(function () { return null; });
   }
 
   function loadVoiceChunk(name, onDone) {
@@ -417,9 +516,6 @@
     }
     voiceChunkState[name] = 'loading';
     voiceChunkWaiters[name] = onDone ? [onDone] : [];
-    var s = document.createElement('script');
-    s.src = voiceChunkUrl(name);
-    s.async = true;
     function settle(ok) {
       voiceChunkState[name] = ok ? 'done' : 'failed';
       var list = voiceChunkWaiters[name] || [];
@@ -428,14 +524,31 @@
         try { list[i](ok); } catch (e) { /* 单个回调失败不影响其它 */ }
       }
     }
-    s.onload = function () { settle(true); };
-    s.onerror = function () {
-      /* 失败不再静默标成 done：否则读条会误报「已就绪」，家长也查不出为什么没声音。
-         回调照常触发，教学流程不会被卡住（由调用方决定重试还是继续）。 */
-      console.warn('[voice] 分块加载失败：' + name);
-      settle(false);
-    };
-    document.head.appendChild(s);
+    var path = voiceChunkUrl(name);
+    function run(code) {
+      if (!code) {
+        console.warn('[voice] 分块加载失败：' + name);
+        settle(false);
+        return;
+      }
+      execChunkScript(code, name, function (ok) {
+        if (!ok) console.warn('[voice] 分块执行失败：' + name);
+        settle(ok);
+      });
+    }
+    /* 缓存优先：已预装过就不碰网络，离线也能进 */
+    voiceCached(name).then(function (hit) {
+      if (hit) return hit.text().catch(function () { return null; });
+      return packFetch(path, { timeout: 22000 }).then(function (res) {
+        if (!res) return null;
+        var copy = res.clone();
+        if (window.caches) {
+          caches.open(VOICE_CACHE).then(function (c) { return c.put(path, copy); })
+            .catch(function () { /* 存储满 / 隐私模式：仍把本次内容执行掉 */ });
+        }
+        return res.text();
+      });
+    }).then(run, function () { run(null); });
   }
 
   function voiceChunkOf(key) {
@@ -551,10 +664,33 @@
       u.root.hidden = false;
       u.root.dataset.state = 'loading';
       u.actions.hidden = true;
+      u.retry.hidden = false;
+      u.cont.hidden = false;
+      u.cont.textContent = '仍然进入';
       u.title.textContent = title || '正在准备语音…';
       u.hint.textContent = '正在下载本关需要的语音素材';
       set(0, total);
       requestAnimationFrame(function () { u.root.classList.add('is-open'); });
+    }
+    /** 字节级进度：全站预装用（块大小差异大，按块数算百分比会跳） */
+    function progress(pct, detail, hint) {
+      var u = ensure(); if (!u) return;
+      if (pct > 100) pct = 100;
+      if (pct < 0) pct = 0;
+      u.bar.style.width = pct + '%';
+      u.jar.style.height = pct + '%';
+      u.pct.textContent = Math.round(pct) + '%';
+      if (detail != null) u.detail.textContent = detail;
+      if (hint != null) u.hint.textContent = hint;
+    }
+    /** 下载中给一个「先玩」出口：不藏按钮，孩子不会被 45MB 堵在门口 */
+    function skip(label, onClick) {
+      var u = ensure(); if (!u) return;
+      u.actions.hidden = false;
+      u.retry.hidden = true;
+      u.cont.hidden = false;
+      u.cont.textContent = label;
+      u.cont.onclick = function () { if (onClick) onClick(); };
     }
     function fail(text, onRetry, onContinue) {
       var u = ensure(); if (!u) return;
@@ -562,6 +698,9 @@
       u.root.dataset.state = 'fail';
       u.hint.textContent = text;
       u.actions.hidden = false;
+      u.retry.hidden = false;
+      u.cont.hidden = false;
+      u.cont.textContent = '仍然进入';
       u.retry.onclick = function () { if (onRetry) onRetry(); };
       u.cont.onclick = function () { if (onContinue) onContinue(); };
       requestAnimationFrame(function () { u.root.classList.add('is-open'); });
@@ -577,7 +716,7 @@
       }, 240);
     }
     return {
-      open: open, set: set, fail: fail, close: close,
+      open: open, set: set, fail: fail, close: close, progress: progress, skip: skip,
       isOpen: function () { var u = ensure(); return !!u && !u.root.hidden; }
     };
   })();
@@ -632,8 +771,12 @@
 
     var pendingVoice = [];
     for (var i = 0; i < names.length; i++) {
-      if (voiceChunkState[names[i]] === 'done') result.loaded += 1;
-      else pendingVoice.push(names[i]);
+      var nm0 = names[i];
+      if (voiceChunkState[nm0] === 'done') { result.loaded += 1; continue; }
+      /* 全站预装已经把这块落盘了：不用再等下载，直接后台执行脚本（读本地缓存，几十毫秒）。
+         这样进关不会为孩子弹一个「下载读条」，实际是从磁盘加载。 */
+      if (assetPack && assetPack.onDisk(nm0)) { loadVoiceChunk(nm0); result.loaded += 1; continue; }
+      pendingVoice.push(nm0);
     }
     var pendingScript = needScript;         // 脚本已就绪时 needScript 就是 false
     result.needed = pendingVoice.length + (pendingScript ? 1 : 0);
@@ -774,15 +917,33 @@
     if (!island || islandScriptReady(island) || islandScriptLoading[island]) return;
     islandScriptLoading[island] = true;
     delete islandScriptFailed[island];
-    var s = document.createElement('script');
-    s.src = 'levels/island-' + (island < 10 ? '0' : '') + island + '.js';
-    s.onload = function () { delete islandScriptLoading[island]; };
-    s.onerror = function () {
+    var path = 'levels/island-' + (island < 10 ? '0' : '') + island + '.js';
+    function done(ok) {
       delete islandScriptLoading[island];
-      islandScriptFailed[island] = true;
-      console.warn('[level] 岛出题器脚本加载失败：' + island);
-    };
-    document.head.appendChild(s);
+      if (!ok) {
+        islandScriptFailed[island] = true;
+        console.warn('[level] 岛出题器脚本加载失败：' + island);
+      }
+    }
+    /* 与语音块同一套通道：缓存优先 → fetch（超时 / 重试 / 备用线路）→ 落盘 → 执行。
+       旧写法 <script src> 断一次就白屏，弱网下这是「进不去关卡」的另一个来源。 */
+    var hit = window.caches
+      ? caches.open(VOICE_CACHE).then(function (c) { return c.match(path); }).catch(function () { return null; })
+      : Promise.resolve(null);
+    hit.then(function (res) {
+      if (res) return res.text();
+      return packFetch(path, { timeout: 20000 }).then(function (r) {
+        if (!r) return null;
+        var copy = r.clone();
+        if (window.caches) {
+          caches.open(VOICE_CACHE).then(function (c) { c.put(path, copy); }).catch(function () { });
+        }
+        return r.text();
+      });
+    }).then(function (code) {
+      if (!code) { done(false); return; }
+      execChunkScript(code, 'island-' + island, done);
+    }, function () { done(false); });
   }
   function whenIslandScriptReady(island, maxMs, onReady) {
     var t0 = Date.now();
@@ -793,8 +954,351 @@
   }
 
 
-  /* 启动即预取公共语音（开场 / 再试一次 / 通关夸奖），不等用户操作 */
-  loadVoiceChunk(window.VOICE_CORE_CHUNK || 'core');
+  /* ================= 素材包：首次全量预装 + 以后按块增量 =================
+     问题来源：语音按岛/关分块、进关现拉。PAD 上一次要拉 2MB 以上，旧实现用
+     <script src> 只有一次机会，断了就整关没声音；家长面板那个「下载全部语音」
+     又是无超时无重试的 c.add()，断在中途只能从头再来。
+
+     这里的做法：
+       1. 构建期生成 pack/manifest.json（每块的字节数 + 内容 hash）；
+       2. 启动时比对「远端清单」与「本地已装」，只下缺的 / 变过的块 —— 这就是更新包；
+       3. 下载走 packFetch（超时 / 退避重试 / 三线路），落进 Cache Storage；
+       4. 每块成功立刻记账，中断后下次从断点继续，不重下已完成的块；
+       5. 首装全屏读条（字节级进度 + 速度 + 剩余），第 1 岛就绪后给「先玩」出口；
+       6. 小的增量更新静默后台完成，不打扰孩子。
+
+     为什么不用 Service Worker 的 precache：45MB 一次性 precache 会让 SW 安装
+     失败（Chrome 对 install 有超时与体积约束），而且一处失败整包回滚。 */
+  var assetPack = (function () {
+    var MANIFEST = 'pack/manifest.json';
+    var KEY = 'lilearn.pack.v2';
+    var busy = false, booted = false;
+    var skipped = false;
+    var diskCache = {};          // 本次会话内已确认落盘的块名，供进关判定用
+    var lastManifest = null;     // 最近一次拿到的清单，供家长面板「重新下载」复用
+
+    function readLocal() {
+      try {
+        var raw = localStorage.getItem(KEY);
+        if (!raw) return null;
+        var o = JSON.parse(raw);
+        if (!o || typeof o !== 'object' || !o.files) return null;
+        return o;
+      } catch (e) { return null; }
+    }
+    function writeLocal(o) {
+      try { localStorage.setItem(KEY, JSON.stringify(o)); } catch (e) { /* 隐私模式 */ }
+    }
+
+    /** 清单：先网络（7 秒超时），失败回落到缓存里那份；都没有则用索引拼一个最小清单 */
+    function loadManifest() {
+      return packFetch(MANIFEST, { timeout: 7000, tries: 2 }).then(function (res) {
+        if (!res) return null;
+        return res.text().then(function (txt) {
+          if (window.caches) {
+            caches.open(VOICE_CACHE).then(function (c) {
+              c.put(MANIFEST, new Response(txt, { headers: { 'Content-Type': 'application/json' } }));
+            }).catch(function () { /* 存不下不影响本次使用 */ });
+          }
+          try { return JSON.parse(txt); } catch (e) { return null; }
+        });
+      }).then(function (mf) {
+        if (mf && mf.files && mf.files.length) return mf;
+        if (!window.caches) return null;
+        return caches.open(VOICE_CACHE).then(function (c) {
+          return c.match(MANIFEST);
+        }).then(function (hit) {
+          if (!hit) return null;
+          return hit.text().then(function (txt) {
+            try { return JSON.parse(txt); } catch (e) { return null; }
+          });
+        }).catch(function () { return null; });
+      });
+    }
+
+    /** 清单拿不到时（老缓存 / 离线首装）用索引兜底：能下多少下多少，只是无法增量 */
+    function fallbackManifest() {
+      var names = {}, i;
+      var forMap = window.VOICE_CHUNK_FOR || {};
+      for (var k in forMap) if (forMap[k]) names[forMap[k]] = 1;
+      var ofIsland = window.VOICE_CHUNK_OF_ISLAND || {};
+      for (var d in ofIsland) {
+        for (i = 0; i < ofIsland[d].length; i++) names[ofIsland[d][i]] = 1;
+      }
+      var files = [];
+      for (var n in names) {
+        files.push({ n: n, p: voiceChunkUrl(n), s: 0, h: '', k: 'voice' });
+      }
+      if (!files.length) return null;
+      return { rev: 'fallback-' + files.length, total: 0, files: files };
+    }
+
+    /** 下载优先级：公共语音 → 第 1 岛 → 第 2 岛 …… 越早能玩的越先到 */
+    function rank(f) {
+      if (f.n === 'core') return 0;
+      if (f.n === 'index') return 1;
+      var m = /island[-_](\d+)/.exec(f.p || f.n);
+      var isl = m ? parseInt(m[1], 10) : 99;
+      /* 同一岛里：出题器脚本先于语音块（脚本 100KB，语音 2MB） */
+      var code = f.k === 'code' ? 0 : 1;
+      return 10 + isl * 2 + code * 0.5;
+    }
+
+    function plan(mf, lo) {
+      var have = (lo && lo.files) || {};
+      var out = [];
+      for (var i = 0; i < mf.files.length; i++) {
+        var f = mf.files[i];
+        if (!f || !f.p) continue;
+        if (have[f.n] && f.h && have[f.n] === f.h) continue;   // 同块同 hash：跳过
+        out.push(f);
+      }
+      out.sort(function (a, b) { return rank(a) - rank(b); });
+      return out;
+    }
+
+    function bytesOf(list) {
+      var s = 0;
+      for (var i = 0; i < list.length; i++) s += (list[i].s || 0);
+      return s;
+    }
+
+    function fmtMB(n) {
+      return (n / 1048576).toFixed(1) + ' MB';
+    }
+    function fmtSec(n) {
+      if (!isFinite(n) || n <= 0) return '';
+      if (n < 60) return Math.round(n) + ' 秒';
+      return Math.floor(n / 60) + ' 分 ' + Math.round(n % 60) + ' 秒';
+    }
+
+    /** 单块：先删旧副本 → 下载 → 落盘。
+        不能「缓存里有就跳过」：items 本身就是「缺的 / 内容变过的」，
+        旧副本还在的话会静默用回老语音（更新包失效）。 */
+    function fetchOne(f) {
+      var path = f.p;
+      return new Promise(function (resolve) {
+        if (!window.caches) { resolve({ ok: false }); return; }
+        caches.open(VOICE_CACHE).then(function (c) {
+          return c.delete(path).catch(function () { /* 本来就没有 */ });
+        }).then(function () {
+          return packFetch(path, { timeout: 26000 });
+        }).then(function (res) {
+          if (!res) { resolve({ ok: false }); return; }
+          return res.blob().then(function (blob) {
+            /* 大小必须与清单一致：备用 CDN 对 @main 有 12 小时缓存，
+               可能返回上一版内容。只认 200 会把旧语音当新版落盘，静默用错版本。 */
+            if (f.s && blob.size && blob.size !== f.s) {
+              console.warn('[pack] 大小不符，视为失败：' + f.n + ' ' + blob.size + '≠' + f.s);
+              resolve({ ok: false });
+              return;
+            }
+            return caches.open(VOICE_CACHE).then(function (c) {
+              return c.put(path, new Response(blob, {
+                headers: {
+                  'Content-Type': 'text/javascript',
+                  'Content-Length': String(blob.size)
+                }
+              }));
+            }).then(function () {
+              diskCache[f.n] = 1;
+              resolve({ ok: true, bytes: blob.size || f.s || 0 });
+            });
+          });
+        }).catch(function () { resolve({ ok: false }); });
+      });
+    }
+
+    var ui = { bytes: 0, total: 0, done: 0, count: 0, t0: 0, dirty: 0, lastPaint: 0 };
+
+    function paint(force) {
+      var now = Date.now();
+      if (!force && now - ui.lastPaint < 120) return;
+      ui.lastPaint = now;
+      var pct = ui.total ? Math.min(100, Math.round(ui.bytes * 100 / ui.total)) : 0;
+      var spent = (now - ui.t0) / 1000;
+      var speed = spent > 1.2 ? ui.bytes / spent : 0;
+      var rest = speed > 1024 ? (ui.total - ui.bytes) / speed : 0;
+      var bits = [];
+      if (ui.total > 0) bits.push(fmtMB(ui.bytes) + ' / ' + fmtMB(ui.total));
+      if (speed > 1024) bits.push(fmtMB(speed) + '/秒');
+      if (rest > 1) bits.push('约 ' + fmtSec(rest));
+      /* 块数已经显示在进度右侧（13 / 69），正文不再重复，避免小屏折成两行 */
+      assetLoader.progress(pct, ui.done + ' / ' + ui.count, bits.join(' · '));
+    }
+
+    /** 第 1 岛能不能立刻玩：看「已落盘」或「已执行」，预装不执行脚本，只看磁盘 */
+    function firstIslandReady() {
+      var list = (window.VOICE_CHUNK_OF_ISLAND || {})[1] || [];
+      var coreOk = voiceChunkState['core'] === 'done' || !!diskCache['core'];
+      if (!coreOk) return false;
+      for (var i = 0; i < list.length; i++) {
+        if (voiceChunkState[list[i]] !== 'done' && !diskCache[list[i]]) return false;
+      }
+      return true;
+    }
+
+    function allowSkip() {
+      if (skipped) return;
+      assetLoader.skip('先玩第 1 关（其余后台继续）', function () {
+        skipped = true;
+        assetLoader.close();
+        toast('剩余素材在后台继续下载');
+      });
+    }
+
+    /**
+     * 执行下载。opt:
+     *   items     待下清单（默认由 manifest 计算）
+     *   silent    不显示读条（小更新）
+     *   force     忽略本地记录，全部重下
+     */
+    function run(opt) {
+      opt = opt || {};
+      if (busy) return Promise.resolve({ ok: false, busy: true });
+      var mf = opt.manifest || lastManifest || null;
+      if (!mf && !opt.items) mf = fallbackManifest();   // 家长手动下载时的兜底
+      var lo = readLocal();
+      var items = opt.items || (mf ? plan(mf, lo) : []);
+      if (opt.force) {
+        items = mf ? mf.files.slice() : items;
+        lo = null;
+      }
+      if (!items.length) return Promise.resolve({ ok: true, nothing: true });
+
+      busy = true;
+      ui.bytes = 0; ui.total = bytesOf(items); ui.done = 0;
+      ui.count = items.length; ui.t0 = Date.now(); ui.lastPaint = 0;
+      var failed = [];
+      var totalCount = items.length;
+      var silent = !!opt.silent;
+      var firstTotal = !lo || !lo.rev;
+
+      if (!silent) {
+        assetLoader.open(firstTotal ? '正在准备游戏素材' : '正在更新游戏素材', totalCount);
+        paint(true);
+      }
+
+      var idx = 0, active = 0, conc = opt.conc || 2;
+
+      return new Promise(function (resolve) {
+        function finishOne(f, r) {
+          active--;
+          if (r && r.ok) {
+            ui.bytes += (r.bytes || f.s || 0);
+            ui.done += 1;
+            /* 立刻记账：中途退出 / 断网，下次只补没下的块 */
+            var cur = readLocal() || { rev: '', files: {} };
+            if (!cur.files) cur.files = {};
+            cur.files[f.n] = f.h || ('size' + (f.s || 0));
+            cur.rev = (mf && mf.rev) || cur.rev || '';
+            cur.at = Date.now();
+            writeLocal(cur);
+          } else {
+            failed.push(f);
+          }
+          if (!silent) {
+            paint(false);
+            if (ui.done + failed.length >= totalCount) paint(true);
+            if (!skipped && ui.done >= 2 && firstIslandReady()) allowSkip();
+          }
+          drive();
+        }
+
+        function startOne(f) {
+          active++;
+          return fetchOne(f).then(function (r) { finishOne(f, r); });
+        }
+        function drive() {
+          if (idx >= items.length && active === 0) {
+            busy = false;
+            var ok = failed.length === 0;
+            if (silent) {
+              if (!ok) console.warn('[pack] 静默更新有 ' + failed.length + ' 块未完成');
+              resolve({ ok: ok, failed: failed });
+              return;
+            }
+            if (ok) {
+              assetLoader.progress(100, ui.done + ' / ' + ui.count, '素材已就绪，没网也能玩');
+              setTimeout(function () {
+                assetLoader.close();
+                if (!skipped) toast('素材已全部就绪');
+                resolve({ ok: true, failed: [] });
+              }, 300);
+            } else {
+              var msg = failed.length + ' 块没下载成功，可以重试，或先玩已经好的关卡';
+              assetLoader.fail(msg, function () {
+                assetLoader.close();
+                run({ items: failed, manifest: mf, conc: 2 });
+              }, function () {
+                assetLoader.close();
+                toast('素材未下完，受影响的部分可能没有声音');
+                resolve({ ok: false, failed: failed });
+              });
+            }
+            return;
+          }
+          var slots = conc - active;
+          for (var s = 0; s < slots && idx < items.length; s++) {
+            startOne(items[idx++]);
+          }
+        }
+
+        drive();
+      });
+    }
+
+    function boot() {
+      if (booted) return;
+      booted = true;
+      if (!window.caches || !window.Request) return;
+      /* 申请持久化：45MB 缓存在存储紧张时会被浏览器清掉，清掉就等于白下 */
+      try {
+        if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+      } catch (e) { /* 不支持就算了 */ }
+
+      loadManifest().then(function (mf) {
+        /* 连清单都拿不到，说明网络根本没通：这时候弹「45MB 下载失败」只会让人更挫败。
+           直接放过，孩子先看地图；等网络恢复，下次启动会重新触发。 */
+        if (!mf) return;
+        lastManifest = mf;
+        var lo = readLocal();
+        /* 已装过的块先记进内存：进关判定据此跳过「下载读条」（内容仍在磁盘，用时才执行） */
+        if (lo && lo.files) for (var n in lo.files) diskCache[n] = 1;
+        var todo = plan(mf, lo);
+        if (!todo.length) return;
+        /* 待下的块要从「已就绪」名单里摘掉：内容变过的块必须重新下，
+           否则进关会读到旧副本，更新包等于没发。 */
+        for (var ti = 0; ti < todo.length; ti++) delete diskCache[todo[ti].n];
+        var bytes = bytesOf(todo);
+        var firstTime = !lo || !lo.rev;
+        /* 增量很小又已装过：静默后台下，不打断孩子 */
+        if (!firstTime && bytes <= 3145728) {
+          run({ items: todo, manifest: mf, silent: true });
+          return;
+        }
+        run({ items: todo, manifest: mf });
+      });
+    }
+
+    return {
+      boot: boot,
+      run: run,
+      /** 该块是否已在本地（预装落盘过）——进关时据此跳过「下载读条」 */
+      onDisk: function (name) { return !!diskCache[name]; },
+      status: function () {
+        var lo = readLocal();
+        return { rev: lo ? lo.rev : '', count: lo && lo.files ? Object.keys(lo.files).length : 0, busy: busy };
+      },
+      reset: function () {
+        try { localStorage.removeItem(KEY); } catch (e) { }
+        diskCache = {};
+      }
+    };
+  })();
+  /* 排查接口：控制台可看 __lilearnPack.status()，也可手动 __lilearnPack.run({force:true}) */
+  try { window.__lilearnPack = assetPack; } catch (e) { }
+
 
   var cache = new Map();
   var current = null;
@@ -2396,39 +2900,27 @@
   }
 
   function downloadVoicePack() {
-    if (voicePackBusy || !window.caches || !window.Request) return;
-    var names = voiceChunkNames();
-    if (!names.length) { setVoicePackStatus('语音索引还没准备好'); return; }
+    if (voicePackBusy) return;
+    if (!window.caches || !window.Request) return;
     voicePackBusy = true;
     voicePackBtn.disabled = true;
-
-    caches.open(VOICE_PACK).then(function (c) {
-      var i = 0;
-      (function step() {
-        if (i >= names.length) {
-          voicePackBusy = false;
-          voicePackBtn.disabled = false;
-          voicePackBtn.textContent = '删除离线语音';
-          voicePackBtn.dataset.mode = 'remove';
-          setVoicePackStatus('已全部下载，没网也能玩');
-          toast('离线语音已下载完');
-          return;
-        }
-        var url = voiceChunkUrl(names[i++]);
-        /* 串行下载：并行会把带宽切碎，首块反而更晚到；这里是一次性的后台任务，慢一点没关系 */
-        c.add(new Request(url, { cache: 'reload' })).then(function () {
-          setVoicePackStatus('正在下载 ' + i + ' / ' + names.length + '（' + Math.round(i * 100 / names.length) + '%）');
-          step();
-        }, function () {
-          voicePackBusy = false;
-          voicePackBtn.disabled = false;
-          setVoicePackStatus('下载中断了，检查网络后再点一次');
-        });
-      })();
-    }).catch(function () {
+    setVoicePackStatus('正在下载…');
+    /* 复用全站预装的下载器：有超时、有重试、有备用线路、断了能接着下。
+       旧实现是裸 c.add() 串行，一次抖动就整轮作废，正是「点几次都失败」的来源。 */
+    assetPack.run({ force: true, conc: 2 }).then(function (r) {
       voicePackBusy = false;
       voicePackBtn.disabled = false;
-      setVoicePackStatus('下载失败，这个浏览器可能不允许离线缓存');
+      if (r && r.ok) {
+        setVoicePackStatus('已全部下载，没网也能玩');
+        voicePackBtn.textContent = '删除离线语音';
+        voicePackBtn.dataset.mode = 'remove';
+      } else {
+        setVoicePackStatus('下载中断了，检查网络后再点一次');
+      }
+    }, function () {
+      voicePackBusy = false;
+      voicePackBtn.disabled = false;
+      setVoicePackStatus('下载失败，检查网络后再点一次');
     });
   }
 
@@ -34893,6 +35385,12 @@
   showScreen('map');
   mountMapBuddy();
   renderMap();
+
+  /* 素材预装：首装全量（全屏读条 + 先玩出口），以后只补变动的块（增量更新）。
+     延迟 500ms 让地图先画出来，避免孩子对着白屏等。 */
+  setTimeout(function () {
+    try { assetPack.boot(); } catch (e) { console.warn('[pack] 预装启动失败', e); }
+  }, 500);
 
   // 云存档：有令牌就先连（云端优先），连不上就继续用本地缓存
   cloudLoad();
