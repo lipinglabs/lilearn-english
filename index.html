@@ -497,6 +497,24 @@
     document.head.appendChild(s);
   }
 
+  /** 老内核兜底：少数浏览器不支持 blob 脚本，或根本没有 fetch。
+      此时退回 <script src>——内容多半已在 Cache Storage 里，SW 会直接命中，不会再走网络。 */
+  function fallbackLoadScript(name, settle) {
+    var s = document.createElement('script');
+    var done = false;
+    function fin(ok) {
+      if (done) return;
+      done = true;
+      if (!ok) console.warn('[voice] 分块加载失败：' + name);
+      settle(ok);
+    }
+    s.src = voiceChunkUrl(name);
+    s.async = true;
+    s.onload = function () { fin(true); };
+    s.onerror = function () { fin(false); };
+    document.head.appendChild(s);
+  }
+
   var VOICE_CACHE = 'lilearn-voice-pack';
 
   function voiceCached(name) {
@@ -526,14 +544,11 @@
     }
     var path = voiceChunkUrl(name);
     function run(code) {
-      if (!code) {
-        console.warn('[voice] 分块加载失败：' + name);
-        settle(false);
-        return;
-      }
+      if (!code) { fallbackLoadScript(name, settle); return; }
       execChunkScript(code, name, function (ok) {
-        if (!ok) console.warn('[voice] 分块执行失败：' + name);
-        settle(ok);
+        /* blob 执行失败（老内核 / 严格 CSP）再退回 script 标签一次 */
+        if (ok) settle(true);
+        else fallbackLoadScript(name, settle);
       });
     }
     /* 缓存优先：已预装过就不碰网络，离线也能进 */
